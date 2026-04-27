@@ -29,7 +29,6 @@ jobs:
           server-dir: /backend/ 
         
           dangerous-clean-slate: true
-          create-directories: true
           exclude: |
             **/.git*
             **/.git*/**
