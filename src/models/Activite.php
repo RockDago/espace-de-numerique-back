@@ -6,7 +6,7 @@ class Activite {
     public static function getAll() {
         $db = Database::getConnection();
         // On récupère aussi les infos du profil lié
-        $sql = "SELECT a.*, p.nom as profil_nom, p.role as profil_role, p.fonction as profil_fonction, p.matricule as profil_matricule, p.image as profil_image 
+        $sql = "SELECT a.*, p.nom as profil_nom, p.role as profil_role, p.fonction as profil_fonction, p.matricule as profil_matricule 
                 FROM activites a 
                 LEFT JOIN profils p ON a.profil_id = p.id 
                 ORDER BY a.created_at DESC";
@@ -18,7 +18,7 @@ class Activite {
 
     public static function findById(int $id) {
         $db = Database::getConnection();
-        $sql = "SELECT a.*, p.nom as profil_nom, p.role as profil_role, p.fonction as profil_fonction, p.matricule as profil_matricule, p.image as profil_image 
+        $sql = "SELECT a.*, p.nom as profil_nom, p.role as profil_role, p.fonction as profil_fonction, p.matricule as profil_matricule 
                 FROM activites a 
                 LEFT JOIN profils p ON a.profil_id = p.id 
                 WHERE a.id = ?";
@@ -32,7 +32,7 @@ class Activite {
     public static function search(string $keyword) {
         $db = Database::getConnection();
         $keyword = "%$keyword%";
-        $sql = "SELECT a.*, p.nom as profil_nom, p.role as profil_role, p.fonction as profil_fonction, p.matricule as profil_matricule, p.image as profil_image 
+        $sql = "SELECT a.*, p.nom as profil_nom, p.role as profil_role, p.fonction as profil_fonction, p.matricule as profil_matricule 
                 FROM activites a 
                 LEFT JOIN profils p ON a.profil_id = p.id 
                 WHERE a.nom_activite LIKE ? OR a.responsable LIKE ? OR a.statut LIKE ?
@@ -88,7 +88,7 @@ class Activite {
     public static function delete(int $id) {
         $db = Database::getConnection();
         $stmt = $db->prepare("DELETE FROM activites WHERE id = ?");
-        return $stmt->execute([$id]);
+        return $stmt->execute([$id]) && $stmt->rowCount() > 0;
     }
 
     private static function formatActivite(array $row): array {
@@ -103,15 +103,14 @@ class Activite {
                 'matricule' => $row['profil_matricule'],
                 'nom' => $row['profil_nom'],
                 'role' => $row['profil_role'],
-                'fonction' => $row['profil_fonction'],
-                'image' => $row['profil_image']
+                'fonction' => $row['profil_fonction']
             ];
         } else {
             $activite['profil'] = null;
         }
 
         // Nettoyer les colonnes temporaires
-        unset($activite['profil_nom'], $activite['profil_role'], $activite['profil_fonction'], $activite['profil_matricule'], $activite['profil_image']);
+        unset($activite['profil_nom'], $activite['profil_role'], $activite['profil_fonction'], $activite['profil_matricule']);
         
         return $activite;
     }

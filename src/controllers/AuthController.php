@@ -20,7 +20,11 @@ class AuthController {
         }
 
         if (!password_verify($input['mot_de_passe'], $user['mot_de_passe'])) {
-            Response::json(['message' => 'Mot de passe incorrect'], 401);
+            Response::json(['message' => 'Identifiant ou mot de passe incorrect'], 401);
+        }
+
+        if (($user['role'] ?? '') === 'Personnel') {
+            Response::json(['message' => 'Ce profil ne dispose pas d\'un acces applicatif'], 403);
         }
 
         if (!$user['compte_actif']) {
@@ -41,6 +45,7 @@ class AuthController {
 
         // Ne pas renvoyer le mot de passe
         unset($user['mot_de_passe']);
+        unset($user['image']);
 
         Response::json([
             'profil' => $user,

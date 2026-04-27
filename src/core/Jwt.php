@@ -6,7 +6,12 @@ class Jwt {
     }
 
     private static function base64UrlDecode(string $data): string {
-        return base64_decode(strtr($data, '-_', '+/'));
+        $decoded = base64_decode(strtr($data, '-_', '+/'), true);
+        if ($decoded === false) {
+            throw new Exception('Encodage invalide');
+        }
+
+        return $decoded;
     }
 
     public static function encode(array $payload, string $secret): string {
@@ -29,6 +34,11 @@ class Jwt {
         }
 
         [$headerEncoded, $payloadEncoded, $signatureEncoded] = $parts;
+        $header = json_decode(self::base64UrlDecode($headerEncoded), true);
+
+        if (!is_array($header) || ($header['alg'] ?? '') !== 'HS256') {
+            throw new Exception('Algorithme invalide');
+        }
 
         $expected = self::base64UrlEncode(
             hash_hmac('sha256', $headerEncoded . "." . $payloadEncoded, $secret, true)
@@ -40,7 +50,7 @@ class Jwt {
 
         $payload = json_decode(self::base64UrlDecode($payloadEncoded), true);
 
-        if (!$payload) {
+        if (!is_array($payload) || !isset($payload['sub'])) {
             throw new Exception('Payload invalide');
         }
 
