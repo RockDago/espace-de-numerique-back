@@ -1,65 +1,170 @@
 <?php
 
-require_once __DIR__ . '/../core/Response.php';
-require_once __DIR__ . '/../core/Jwt.php';
-require_once __DIR__ . '/../models/User.php';
-require_once __DIR__ . '/../middlewares/AuthMiddleware.php';
+/**
+ * ---------------------------------------------------------------
+ * AuthController - Authentification des utilisateurs
+ * ---------------------------------------------------------------
+ *
+ * Gère la connexion (login), la récupération du profil connecté,
+ * et la déconnexion.
+ */
 
-class AuthController {
-    public function login() {
-        $input = json_decode(file_get_contents('php://input'), true);
-        
+class AuthController
+{
+    /** Longueur du matricule (6 chiffres) */
+    private const LONGUEUR_MATRICULE = 6;
+
+    /** Taille max du mot de passe */
+    private const PASSWORD_MAX = 16;
+
+    /** Rate limiting : tentatives max */
+    private const RATE_LIMIT_MAX = 5;
+
+    /** Rate limiting : fenêtre en secondes (15 minutes) */
+    private const RATE_LIMIT_FENÊTRE = 900;
+
+    // ---------------------------------------------------------------
+    // Connexion
+    // ---------------------------------------------------------------
+
+    /**
+     * Authentifie un utilisateur avec son matricule et mot de passe.
+     *
+     * POST /api/login
+     * Corps : { "matricule": "123456", "mot_de_passe": "..." }
+     */
+    public function login(Request $req): void
+    {
+        $input = $req->corps();
+
+        // Rate limiting basé sur l'IP
+        $ip = $req->ip();
+        $limiteur = new RateLimiter('login', self::RATE_LIMIT_MAX, self::RATE_LIMIT_FENÊTRE);
+        if ($limiteur->aAtteintLaLimite($ip)) {
+            Response::erreur(
+                'Trop de tentatives de connexion. Réessayez dans 15 minutes.',
+                429
+            );
+        }
+
+        // Vérifier la présence des champs obligatoires
         if (!isset($input['matricule']) || !isset($input['mot_de_passe'])) {
-            Response::json(['message' => 'Matricule et mot de passe requis'], 400);
+            $limiteur->enregistrer($ip);
+            Response::validationErreur('Matricule et mot de passe requis');
         }
 
-        $user = User::findByMatricule($input['matricule']);
+        // Nettoyer et valider le matricule (6 chiffres)
+        $matricule = preg_replace('/\D/', '', (string) $input['matricule']);
+        $motDePasse = (string) $input['mot_de_passe'];
 
-        if (!$user) {
+        if (strlen($matricule) !== self::LONGUEUR_MATRICULE) {
+            $limiteur->enregistrer($ip);
+            Response::validationErreur('Le matricule doit contenir exactement 6 chiffres');
+        }
+
+        if ($motDePasse === '' || strlen($motDePasse) > self::PASSWORD_MAX) {
+            $limiteur->enregistrer($ip);
+            Response::validationErreur('Mot de passe invalide');
+        }
+
+        // Rechercher l'utilisateur par matricule
+        $utilisateur = User::trouverParMatricule($matricule);
+
+        if (!$utilisateur || !password_verify($motDePasse, $utilisateur['mot_de_passe'])) {
+            $limiteur->enregistrer($ip);
+
+            // Journaliser l'échec de connexion
+            if (Schema::tableExists('audit_logs')) {
+                AuditLog::journaliser(
+                    $utilisateur ?: ['id' => null, 'direction_id' => null],
+                    'login_failed',
+                    'profil',
+                    $utilisateur['id'] ?? null,
+                    ['ip' => $ip, 'matricule' => $matricule]
+                );
+            }
+
             Response::json(['message' => 'Identifiant ou mot de passe incorrect'], 401);
         }
 
-        if (!password_verify($input['mot_de_passe'], $user['mot_de_passe'])) {
-            Response::json(['message' => 'Identifiant ou mot de passe incorrect'], 401);
+        // Vérifier que le compte est actif
+        if (!$utilisateur['compte_actif']) {
+            Response::accèsRefusé('Votre compte est désactivé. Veuillez contacter l\'administrateur.');
         }
 
-        if (($user['role'] ?? '') === 'Personnel') {
-            Response::json(['message' => 'Ce profil ne dispose pas d\'un acces applicatif'], 403);
+        // Normaliser le rôle
+        $utilisateur['role_normalized'] = Roles::normaliser(
+            $utilisateur['role_normalized'] ?? $utilisateur['role'] ?? ''
+        );
+
+        // Vérifier la direction (sauf superadmin)
+        if (!Roles::estSuperadmin($utilisateur)) {
+            $directionId = $utilisateur['direction_id'] ?? null;
+            if ($directionId === null || (int) $directionId <= 0) {
+                Response::accèsRefusé('Aucune direction n\'est rattachée à ce compte');
+            }
+
+            if (Schema::tableExists('directions') && !Direction::estActive((int) $directionId)) {
+                Response::accèsRefusé('Votre direction est inactive. Veuillez contacter le superadmin.');
+            }
         }
 
-        if (!$user['compte_actif']) {
-            Response::json(['message' => 'Votre compte est désactivé. Veuillez contacter l\'administrateur.'], 403);
-        }
+        // Générer le token JWT
+        $config = require __DIR__ . '/../../config/app.php';
 
-        $config = require __DIR__ . '/../config/database.php';
-        
         $payload = [
-            'sub' => $user['id'],
-            'matricule' => $user['matricule'],
-            'role' => $user['role'],
-            'iat' => time(),
-            'exp' => time() + (60 * 60 * 8) // 8 heures
+            'sub'            => (int) $utilisateur['id'],
+            'matricule'      => $utilisateur['matricule'],
+            'role'           => $utilisateur['role'],
+            'role_normalized' => $utilisateur['role_normalized'],
+            'direction_id'   => $utilisateur['direction_id'] ?? null,
+            'iat'            => time(),
+            'exp'            => time() + $config['jwt']['expiration'],
         ];
 
-        $token = Jwt::encode($payload, $config['jwt_secret']);
+        $token = Jwt::encoder($payload, $config['jwt']['secret']);
 
-        // Ne pas renvoyer le mot de passe
-        unset($user['mot_de_passe']);
-        unset($user['image']);
+        // Retirer les données sensibles de la réponse
+        unset($utilisateur['mot_de_passe'], $utilisateur['image']);
 
-        Response::json([
-            'profil' => $user,
-            'token' => $token
+        // Journaliser la connexion superadmin
+        if (Roles::estSuperadmin($utilisateur)) {
+            AuditLog::journaliser($utilisateur, 'login_superadmin', 'profil', $utilisateur['id']);
+        }
+
+        Response::succès([
+            'profil' => $utilisateur,
+            'token'  => $token,
         ]);
     }
 
-    public function me() {
-        $user = AuthMiddleware::handle();
-        Response::json($user);
+    // ---------------------------------------------------------------
+    // Profil connecté
+    // ---------------------------------------------------------------
+
+    /**
+     * Retourne les informations de l'utilisateur connecté.
+     *
+     * GET /api/me
+     */
+    public function me(Request $req): void
+    {
+        $utilisateur = AuthMiddleware::vérifier($req);
+        unset($utilisateur['mot_de_passe']);
+        Response::succès($utilisateur);
     }
 
-    public function logout() {
-        // Le logout côté serveur est souvent juste un succès (le client supprime le token)
-        Response::json(['message' => 'Déconnecté avec succès']);
+    // ---------------------------------------------------------------
+    // Déconnexion
+    // ---------------------------------------------------------------
+
+    /**
+     * Déconnecte l'utilisateur (côté client, pas de traitement serveur).
+     *
+     * POST /api/logout
+     */
+    public function logout(Request $req): void
+    {
+        Response::succès(['message' => 'Déconnecté avec succès']);
     }
 }

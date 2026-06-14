@@ -1,76 +1,100 @@
 <?php
 
-require_once __DIR__ . '/../core/Jwt.php';
-require_once __DIR__ . '/../core/Response.php';
-require_once __DIR__ . '/../models/User.php';
+/**
+ * ---------------------------------------------------------------
+ * AuthMiddleware - Authentification par token JWT
+ * ---------------------------------------------------------------
+ *
+ * Vérifie que la requête contient un token JWT valide dans
+ * l'en-tête Authorization: Bearer <token>.
+ * Retourne l'utilisateur authentifié ou envoie une erreur 401.
+ */
 
-class AuthMiddleware {
-    private static function getHeaders(): array {
-        if (function_exists('getallheaders')) {
-            return array_change_key_case(getallheaders(), CASE_LOWER);
+class AuthMiddleware
+{
+    /**
+     * Vérifie le token JWT et retourne l'utilisateur authentifié.
+     *
+     * @param  Request|null $requête (Optionnel) Requête HTTP
+     * @return array Données de l'utilisateur authentifié
+     */
+    public static function vérifier(?Request $requête = null): array
+    {
+        if ($requête === null) {
+            $requête = new Request();
         }
 
-        $headers = [];
-        foreach ($_SERVER as $key => $value) {
-            if (str_starts_with($key, 'HTTP_')) {
-                $name = strtolower(str_replace('_', '-', substr($key, 5)));
-                $headers[$name] = $value;
-            }
+        // Récupérer le token Bearer depuis l'en-tête Authorization
+        $token = $requête->token();
+        if ($token === '') {
+            Response::nonAuthentifié('Token Bearer manquant');
         }
 
-        return $headers;
-    }
-
-    public static function handle(): array {
-        $headers = self::getHeaders();
-        $authHeader = $headers['authorization'] ?? '';
-
-        if (!$authHeader || !str_starts_with($authHeader, 'Bearer ')) {
-            Response::json(['message' => 'Token Bearer manquant'], 401);
-            exit;
-        }
-
-        $token = trim(substr($authHeader, 7));
-        if (empty($token)) {
-            Response::json(['message' => 'Token vide'], 401);
-            exit;
-        }
-
-        $config = require __DIR__ . '/../config/database.php';
+        // Décoder le token JWT
+        $config = require __DIR__ . '/../../config/app.php';
 
         try {
-            $payload = Jwt::decode($token, $config['jwt_secret']);
-            $user = User::findById((int)$payload['sub']);
-
-            if (!$user) {
-                Response::json(['message' => 'Utilisateur introuvable'], 401);
-                exit;
-            }
-
-            if (isset($user['compte_actif']) && !$user['compte_actif']) {
-                Response::json(['message' => 'Compte desactive'], 403);
-                exit;
-            }
-
-            return $user;
+            $payload = Jwt::decoder($token, $config['jwt']['secret']);
         } catch (Exception $e) {
-            Response::json(['message' => 'Token invalide'], 401);
-            exit;
-        }
-    }
-
-    public static function requireRole(array $roles): array {
-        $user = self::handle();
-
-        if (!in_array($user['role'] ?? '', $roles, true)) {
-            Response::json(['message' => 'Acces refuse'], 403);
-            exit;
+            Response::nonAuthentifié('Token invalide ou expiré');
         }
 
-        return $user;
+        // Charger l'utilisateur depuis la base de données
+        $utilisateur = User::trouverParId((int) $payload['sub']);
+
+        if (!$utilisateur) {
+            Response::nonAuthentifié('Utilisateur introuvable');
+        }
+
+        // Vérifier que le compte est actif
+        if (isset($utilisateur['compte_actif']) && !$utilisateur['compte_actif']) {
+            Response::accèsRefusé('Compte désactivé');
+        }
+
+        // Vérifier la direction rattachée (sauf pour superadmin)
+        $utilisateur['role_normalized'] = Roles::normaliser(
+            $utilisateur['role_normalized'] ?? $utilisateur['role'] ?? ''
+        );
+
+        if (!Roles::estSuperadmin($utilisateur)) {
+            $directionId = $utilisateur['direction_id'] ?? null;
+            if ($directionId === null || (int) $directionId <= 0) {
+                Response::accèsRefusé('Aucune direction rattachée à ce compte');
+            }
+
+            if (Schema::tableExists('directions') && !Direction::estActive((int) $directionId)) {
+                Response::accèsRefusé('Direction inactive');
+            }
+        }
+
+        return $utilisateur;
     }
 
-    public static function requireAdmin(): array {
-        return self::requireRole(['Administrateur']);
+    /**
+     * Configure un middleware qui exige un ou plusieurs rôles spécifiques.
+     *
+     * Exemple : AuthMiddleware::exigerRôle(['admin', 'superadmin'])
+     *
+     * @param  array    $rôles Liste des rôles autorisés
+     * @return callable Middleware à passer au Router
+     */
+    public static function exigerRôle(array $rôles): callable
+    {
+        return function (Request $requête) use ($rôles): void {
+            $utilisateur = self::vérifier($requête);
+            $rôle = Roles::normaliser(
+                $utilisateur['role_normalized'] ?? $utilisateur['role'] ?? ''
+            );
+
+            if (!in_array($rôle, array_map([Roles::class, 'normaliser'], $rôles), true)) {
+                Response::accèsRefusé('Vous n\'avez pas les droits nécessaires');
+            }
+
+            // Stocker l'utilisateur dans la requête pour les contrôleurs
+            $requête->setParametres(array_merge(
+                $requête->parametres(),
+                ['_utilisateur' => $utilisateur]
+            ));
+        };
     }
 }

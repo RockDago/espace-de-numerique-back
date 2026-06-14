@@ -1,6 +1,9 @@
 Options -MultiViews
 RewriteEngine On
 
+# Préserver correctement SCRIPT_NAME et REQUEST_URI après réécriture
+SetEnvIf Request_URI "^" SCRIPT_NAME=/index.php
+
 # ----------------------------------------------------------------------
 # 1. Autoriser Apache à transmettre le header Authorization à PHP
 # ----------------------------------------------------------------------
@@ -13,4 +16,4 @@ RewriteRule .* - [e=HTTP_AUTHORIZATION:%1]
 # ----------------------------------------------------------------------
 RewriteCond %{REQUEST_FILENAME} !-f
 RewriteCond %{REQUEST_FILENAME} !-d
-RewriteRule ^(.*)$ index.php [QSA,L]
+RewriteRule ^(.*)$ index.php [QSA,L,PT]
